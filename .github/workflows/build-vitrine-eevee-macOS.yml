@@ -1,0 +1,174 @@
+name: Build combined Vitrine + Eevee IPA (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL to your decrypted Spotify IPA"
+        required: true
+        type: string
+      eevee_branch:
+        description: "EeveePrebuilt source branch"
+        default: "Master"
+        required: true
+        type: string
+      vitrine_ref:
+        description: "Official Vitrine release/tag or commit"
+        default: "v1.0.0-beta.17"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      THEOS: ${{ github.workspace }}/theos
+
+    steps:
+      - name: Checkout EeveeSpotify source
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ inputs.eevee_branch }}
+          path: eevee-src
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Checkout normal Vitrine source
+        uses: actions/checkout@v5
+        with:
+          repository: My-Name-Is-Jeff/vitrine
+          ref: ${{ inputs.vitrine_ref }}
+          path: vitrine
+          fetch-depth: 0
+
+      - name: Checkout Theos
+        uses: actions/checkout@v5
+        with:
+          repository: theos/theos
+          path: theos
+          submodules: recursive
+
+      - name: Setup Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install build tools
+        run: |
+          brew install make dpkg ldid
+          python3 -m pip install --break-system-packages \
+            git+https://github.com/asdfzxcvbn/pyzule-rw.git
+          cyan --help >/dev/null
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Mask decrypted IPA URL
+        uses: levibostian/action-hide-sensitive-inputs@v1
+
+      - name: Download and validate Spotify IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/combined-input"
+          IPA="$RUNNER_TEMP/combined-input/spotify.ipa"
+          curl -fsSL "$IPA_URL" -o "$IPA"
+
+          case "$(file --mime-type -b "$IPA")" in
+            application/x-ios-app|application/zip) ;;
+            *) echo "::error::Input is not a valid IPA"; exit 1 ;;
+          esac
+
+          APP_DIR=$(unzip -Z1 "$IPA" \
+            | grep -oE '^Payload/[^/]+\.app/' | sort -u | head -1)
+          [ -n "$APP_DIR" ] || {
+            echo "::error::IPA has no Payload/*.app"; exit 1;
+          }
+
+          VERSION=$(unzip -p "$IPA" "${APP_DIR}Info.plist" \
+            | plutil -extract SpotifyVersionMedium raw - 2>/dev/null \
+            || unzip -p "$IPA" "${APP_DIR}Info.plist" \
+              | plutil -extract CFBundleShortVersionString raw -)
+
+          echo "Spotify version detected: $VERSION"
+          case "$VERSION" in
+            9.2.2*) ;;
+            *) echo "::error::This experimental workflow expects Spotify 9.2.2.x; got $VERSION"; exit 1 ;;
+          esac
+
+          echo "SPOTIFY_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build EeveeSpotify rootless package
+        env:
+          THEOS_PACKAGE_SCHEME: rootless
+          REPO_SLUG: SideloadLabs/EeveeSpotifyReincarnated
+          BRANCH_NAME: ${{ inputs.eevee_branch }}
+        run: |
+          cd eevee-src
+          make build-eeveeswiftprotobuf
+          make package FINALPACKAGE=1
+
+          DEB=$(find packages -maxdepth 1 \
+            -name 'com.eevee.spotify_*.deb' -print -quit)
+          [ -n "$DEB" ] || {
+            echo "::error::Eevee rootless package was not produced"; exit 1;
+          }
+
+          mkdir -p "$RUNNER_TEMP/eevee-deb"
+          dpkg-deb -R "$DEB" "$RUNNER_TEMP/eevee-deb"
+
+          DYLIB=$(find "$RUNNER_TEMP/eevee-deb" \
+            -name EeveeSpotify.dylib -print -quit)
+          FRAMEWORK=$(find "$RUNNER_TEMP/eevee-deb" \
+            -type d -name EeveeSwiftProtobuf.framework -print -quit)
+          BUNDLE=$(find "$RUNNER_TEMP/eevee-deb" \
+            -type d -name EeveeSpotify.bundle -print -quit)
+
+          [ -n "$DYLIB" ] || {
+            echo "::error::EeveeSpotify.dylib missing from package"; exit 1;
+          }
+
+          echo "EEVEE_DYLIB=$DYLIB" >> "$GITHUB_ENV"
+          [ -z "$FRAMEWORK" ] || echo "EEVEE_FRAMEWORK=$FRAMEWORK" >> "$GITHUB_ENV"
+          [ -z "$BUNDLE" ] || echo "EEVEE_BUNDLE=$BUNDLE" >> "$GITHUB_ENV"
+
+      - name: Build Vitrine from the same Spotify IPA
+        run: |
+          cd vitrine
+          mkdir -p ipa
+          cp "$RUNNER_TEMP/combined-input/spotify.ipa" ipa/spotify.ipa
+
+          make release IPA="$GITHUB_WORKSPACE/vitrine/ipa/spotify.ipa"
+
+          VITRINE_IPA=$(find out -maxdepth 1 -name '*.ipa' -print -quit)
+          [ -n "$VITRINE_IPA" ] || {
+            echo "::error::Vitrine IPA was not produced"; exit 1;
+          }
+          echo "VITRINE_IPA=$GITHUB_WORKSPACE/vitrine/$VITRINE_IPA" \
+            >> "$GITHUB_ENV"
+
+      - name: Add EeveeSpotify to the Vitrine IPA
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/combined-output"
+          FINAL="$GITHUB_WORKSPACE/combined-output/Vitrine-EeveeSpotify-${SPOTIFY_VERSION}.ipa"
+
+          INJECT=("$EEVEE_DYLIB")
+          [ -z "${EEVEE_FRAMEWORK:-}" ] || INJECT+=("$EEVEE_FRAMEWORK")
+          [ -z "${EEVEE_BUNDLE:-}" ] || INJECT+=("$EEVEE_BUNDLE")
+
+          cyan -i "$VITRINE_IPA" -o "$FINAL" \
+            -f "${INJECT[@]}" -c 1 -m 15.0 -du -s --overwrite
+
+          unzip -l "$FINAL" | grep -q 'EeveeSpotify.dylib' || {
+            echo "::error::EeveeSpotify dylib is missing from combined IPA"; exit 1;
+          }
+          echo "Built combined IPA: $FINAL"
+
+      - name: Upload combined IPA
+        uses: actions/upload-artifact@v5
+        with:
+          name: Vitrine-EeveeSpotify-${{ env.SPOTIFY_VERSION }}
+          path: combined-output/*.ipa
+          if-no-files-found: error
