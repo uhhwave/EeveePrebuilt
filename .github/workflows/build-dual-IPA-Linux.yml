@@ -658,10 +658,10 @@ jobs:
         uses: levibostian/action-hide-sensitive-inputs@v1
 
       - name: Download .deb artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: com.eevee.spotify_${{ env.COMMIT_ID }}-rootless
-          path: deb
+        run: |
+          mkdir -p deb
+          curl -fsSL "https://github.com/NotDarkn/EeveePrebuilt/releases/download/9.2.10-099df7e/com.eevee.spotify_099df7e-rootless.deb" -o deb/com.eevee.spotify_099df7e-rootless.deb
+          echo "COMMIT_ID=099df7e" >> "$GITHUB_ENV"
 
       - name: Download decrypted .ipa
         run: |
